@@ -1,37 +1,42 @@
---[[ Rivals — ESP + Aimbot (client-side, standalone)
+--[[ Rivals — ESP + Aimbot + Triggerbot (client-side, standalone)
      Load with: loadstring(game:HttpGet("https://raw.githubusercontent.com/lastg-code/dwd/refs/heads/main/script.lua", true))()
 ]]
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 
--- tweak these
-local FOV = 220            -- aimbot radius in pixels around the crosshair
-local AIM_SMOOTHING = 18   -- higher = snappier (try 8-30)
-local SHOW_TEAMMATES = true
-
 local state = {
-    espEnabled = false,
     aimEnabled = false,
+    aimFov = 220,
+    aimRange = 250,
+    aimSmoothing = 18,
+    triggerEnabled = false,
+    triggerRange = 80,
+    triggerFov = 30,
+    espEnabled = false,
+    espRange = 500,
+    showTeammates = true,
 }
 
+local ENEMY_COLOR = Color3.fromRGB(255, 70, 70)
+local TEAM_COLOR = Color3.fromRGB(70, 255, 120)
+
 --------------------------------------------------------------------
--- target helpers
+-- targeting helpers
 --------------------------------------------------------------------
-local function isEnemy(player)
-    if player == LocalPlayer then return false end
-    if not SHOW_TEAMMATES and player.Team and LocalPlayer.Team
-        and player.Team == LocalPlayer.Team then
-        return false
-    end
-    return true
+local function isTeammate(player)
+    return player ~= LocalPlayer
+        and player.Team ~= nil
+        and LocalPlayer.Team ~= nil
+        and player.Team == LocalPlayer.Team
 end
 
-local function isTeammate(player)
-    return player ~= LocalPlayer and player.Team and LocalPlayer.Team
-        and player.Team == LocalPlayer.Team
+local function isEnemy(player)
+    if player == LocalPlayer then return false end
+    return not isTeammate(player)
 end
 
 local function getAimPart(player)
@@ -47,9 +52,6 @@ end
 --------------------------------------------------------------------
 -- ESP
 --------------------------------------------------------------------
-local ENEMY_COLOR = Color3.fromRGB(255, 70, 70)
-local TEAM_COLOR = Color3.fromRGB(70, 255, 120)
-
 local espObjects = {}
 
 local function clearEsp(player)
@@ -87,17 +89,12 @@ local function createEsp(player, char, part)
 
     bb.Parent = char
 
-    espObjects[player] = {
-        char = char,
-        highlight = hl,
-        billboard = bb,
-        label = txt,
-    }
-    return espObjects[player]
+    local e = { char = char, highlight = hl, billboard = bb, label = txt }
+    espObjects[player] = e
+    return e
 end
 
 local function updateEsp()
-    -- remove stale ones first
     local stale = {}
     for player, e in pairs(espObjects) do
         if not state.espEnabled
@@ -113,54 +110,61 @@ local function updateEsp()
     if not state.espEnabled then return end
 
     local cam = workspace.CurrentCamera
+    local camPos = cam and cam.CFrame.Position or Vector3.zero
 
     for _, player in ipairs(Players:GetPlayers()) do
-        if isEnemy(player) then
+        if player ~= LocalPlayer then
+            local show = isEnemy(player) or (state.showTeammates and isTeammate(player))
             local char = player.Character
-            local part = getAimPart(player)
+            local part = show and getAimPart(player) or nil
+
             if char and part then
-                local e = espObjects[player]
-                if not e then
-                    e = createEsp(player, char, part)
+                local dist = (camPos - part.Position).Magnitude
+                if dist <= state.espRange then
+                    local e = espObjects[player]
+                    if not e then
+                        e = createEsp(player, char, part)
+                    end
+                    e.highlight.FillColor = isTeammate(player) and TEAM_COLOR or ENEMY_COLOR
+                    e.label.Text = string.format("%s  [%dm]", player.DisplayName, math.floor(dist + 0.5))
+                else
+                    clearEsp(player)
                 end
-
-                e.highlight.FillColor = isTeammate(player)
-                    and TEAM_COLOR or ENEMY_COLOR
-
-                local dist = 0
-                if cam then
-                    dist = math.floor((cam.CFrame.Position - part.Position).Magnitude)
-                end
-                e.label.Text = string.format("%s  [%dm]", player.DisplayName, dist)
+            else
+                clearEsp(player)
             end
-        else
-            clearEsp(player)
         end
     end
 end
 
+RunService.RenderStepped:Connect(updateEsp)
+
 --------------------------------------------------------------------
--- Aimbot
+-- target search (shared by aimbot + triggerbot)
 --------------------------------------------------------------------
-local function getBestTarget()
+local function findTarget(maxFovPx, maxRange)
     local cam = workspace.CurrentCamera
     if not cam then return nil end
 
     local vp = cam.ViewportSize
     local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    local camPos = cam.CFrame.Position
 
-    local bestPart, bestDist = nil, FOV
+    local bestPart, bestDist = nil, maxFovPx
 
     for _, player in ipairs(Players:GetPlayers()) do
         if isEnemy(player) then
             local part = getAimPart(player)
             if part then
-                local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
-                if onScreen and screenPos.Z > 0 then
-                    local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-                    if d < bestDist then
-                        bestDist = d
-                        bestPart = part
+                local distStuds = (camPos - part.Position).Magnitude
+                if distStuds <= maxRange then
+                    local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+                    if onScreen and screenPos.Z > 0 then
+                        local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestPart = part
+                        end
                     end
                 end
             end
@@ -170,17 +174,20 @@ local function getBestTarget()
     return bestPart
 end
 
+--------------------------------------------------------------------
+-- Aimbot
+--------------------------------------------------------------------
 local function aimStep(dt)
     if not state.aimEnabled then return end
 
     local cam = workspace.CurrentCamera
     if not cam then return end
 
-    local target = getBestTarget()
+    local target = findTarget(state.aimFov, state.aimRange)
     if not target then return end
 
     local desired = CFrame.lookAt(cam.CFrame.Position, target.Position)
-    local alpha = 1 - math.exp(-AIM_SMOOTHING * dt)
+    local alpha = 1 - math.exp(-state.aimSmoothing * dt)
     cam.CFrame = cam.CFrame:Lerp(desired, alpha)
 end
 
@@ -190,7 +197,57 @@ RunService:BindToRenderStep(
     aimStep
 )
 
-RunService.RenderStepped:Connect(updateEsp)
+--------------------------------------------------------------------
+-- Triggerbot
+--------------------------------------------------------------------
+local hasMouse1 = type(mouse1press) == "function" and type(mouse1release) == "function"
+
+local vim
+pcall(function()
+    vim = game:GetService("VirtualInputManager")
+end)
+
+local function mouseDown()
+    if hasMouse1 then
+        mouse1press()
+        return true
+    end
+    if vim then
+        return pcall(function()
+            vim:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+        end)
+    end
+    return false
+end
+
+local function mouseUp()
+    if hasMouse1 then
+        mouse1release()
+        return true
+    end
+    if vim then
+        return pcall(function()
+            vim:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+        end)
+    end
+    return false
+end
+
+task.spawn(function()
+    local nextShot = 0
+    while true do
+        task.wait(0.01)
+        if state.triggerEnabled and os.clock() >= nextShot then
+            local target = findTarget(state.triggerFov, state.triggerRange)
+            if target then
+                mouseDown()
+                task.wait(0.025)
+                mouseUp()
+                nextShot = os.clock() + 0.06
+            end
+        end
+    end
+end)
 
 --------------------------------------------------------------------
 -- UI
@@ -201,8 +258,8 @@ gui.ResetOnSpawn = false
 gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(220, 140)
-panel.Position = UDim2.new(0, 12, 0.5, -70)
+panel.Size = UDim2.fromOffset(260, 410)
+panel.Position = UDim2.new(0, 12, 0.5, -205)
 panel.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 panel.BorderSizePixel = 0
 panel.Parent = gui
@@ -212,20 +269,19 @@ panelCorner.CornerRadius = UDim.new(0, 10)
 panelCorner.Parent = panel
 
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, 0, 0, 28)
+title.Size = UDim2.new(1, 0, 0, 30)
 title.BackgroundTransparency = 1
-title.Text = "Rivals"
+title.Text = "Rivals — Menu"
 title.TextColor3 = Color3.fromRGB(255, 255, 255)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
 title.Parent = panel
 
-local function makeButton(text, y)
+local function makeToggle(y, name, stateKey)
     local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, -24, 0, 36)
+    b.Size = UDim2.new(1, -24, 0, 32)
     b.Position = UDim2.fromOffset(12, y)
-    b.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
-    b.Text = text
+    b.Text = name .. ": OFF"
     b.TextColor3 = Color3.fromRGB(255, 255, 255)
     b.Font = Enum.Font.GothamBold
     b.TextSize = 13
@@ -235,25 +291,123 @@ local function makeButton(text, y)
     c.CornerRadius = UDim.new(0, 8)
     c.Parent = b
 
+    local function render(on)
+        b.Text = name .. (on and ": ON" or ": OFF")
+        b.BackgroundColor3 = on
+            and Color3.fromRGB(60, 150, 90)
+            or Color3.fromRGB(55, 55, 55)
+    end
+
+    render(state[stateKey])
+
+    b.MouseButton1Click:Connect(function()
+        state[stateKey] = not state[stateKey]
+        render(state[stateKey])
+    end)
+
     return b
 end
 
-local espBtn = makeButton("ESP: OFF", 36)
-local aimBtn = makeButton("Aimbot: OFF", 82)
+local function makeSlider(y, name, stateKey, min, max, step, suffix)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -24, 0, 16)
+    label.Position = UDim2.fromOffset(12, y)
+    label.BackgroundTransparency = 1
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 12
+    label.TextColor3 = Color3.fromRGB(220, 220, 220)
+    label.Parent = panel
 
-espBtn.MouseButton1Click:Connect(function()
-    state.espEnabled = not state.espEnabled
-    espBtn.Text = state.espEnabled and "ESP: ON" or "ESP: OFF"
-    espBtn.BackgroundColor3 = state.espEnabled
-        and Color3.fromRGB(60, 150, 90)
-        or Color3.fromRGB(55, 55, 55)
-    updateEsp()
-end)
+    local track = Instance.new("TextButton")
+    track.Size = UDim2.new(1, -24, 0, 8)
+    track.Position = UDim2.fromOffset(12, y + 18)
+    track.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
+    track.Text = ""
+    track.AutoButtonColor = false
+    track.Parent = panel
 
-aimBtn.MouseButton1Click:Connect(function()
-    state.aimEnabled = not state.aimEnabled
-    aimBtn.Text = state.aimEnabled and "Aimbot: ON" or "Aimbot: OFF"
-    aimBtn.BackgroundColor3 = state.aimEnabled
-        and Color3.fromRGB(60, 150, 90)
-        or Color3.fromRGB(55, 55, 55)
-end)
+    local tc = Instance.new("UICorner")
+    tc.CornerRadius = UDim.new(1, 0)
+    tc.Parent = track
+
+    local fill = Instance.new("Frame")
+    fill.BackgroundColor3 = Color3.fromRGB(90, 170, 255)
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(1, 0)
+    fc.Parent = fill
+
+    local knob = Instance.new("Frame")
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Size = UDim2.fromOffset(12, 12)
+    knob.Position = UDim2.new(0, 0, 0.5, 0)
+    knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 2
+    knob.Parent = track
+
+    local kc = Instance.new("UICorner")
+    kc.CornerRadius = UDim.new(1, 0)
+    kc.Parent = knob
+
+    local function setValue(v)
+        v = math.clamp(v, min, max)
+        v = min + math.floor((v - min) / step + 0.5) * step
+        v = math.clamp(v, min, max)
+        state[stateKey] = v
+
+        local frac = (v - min) / (max - min)
+        fill.Size = UDim2.fromScale(frac, 1)
+        knob.Position = UDim2.new(frac, 0, 0.5, 0)
+        label.Text = name .. ": " .. math.floor(v + 0.5) .. (suffix or "")
+    end
+
+    local dragging = false
+
+    local function fromX(x)
+        local frac = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+        setValue(min + frac * (max - min))
+    end
+
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            fromX(input.Position.X)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging
+            and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+            fromX(input.Position.X)
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    setValue(state[stateKey])
+    return track
+end
+
+makeToggle(30, "Aimbot", "aimEnabled")
+makeSlider(68, "Aim FOV", "aimFov", 20, 600, 5, "px")
+makeSlider(104, "Aim Range", "aimRange", 20, 600, 10, " studs")
+makeSlider(140, "Smoothing", "aimSmoothing", 1, 40, 1, "")
+
+makeToggle(176, "Triggerbot", "triggerEnabled")
+makeSlider(214, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
+makeSlider(250, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
+
+makeToggle(286, "ESP", "espEnabled")
+makeSlider(324, "ESP Range", "espRange", 50, 1000, 10, " studs")
+makeToggle(360, "Show teammates", "showTeammates")
