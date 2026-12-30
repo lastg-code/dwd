@@ -8,6 +8,16 @@ local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 
+local AIM_PART_OPTIONS = {
+    { label = "Head",  names = { "Head" } },
+    { label = "Torso", names = { "UpperTorso", "Torso", "LowerTorso" } },
+    { label = "Root",  names = { "HumanoidRootPart" } },
+    { label = "L.Arm", names = { "LeftUpperArm", "Left Arm" } },
+    { label = "R.Arm", names = { "RightUpperArm", "Right Arm" } },
+    { label = "L.Leg", names = { "LeftUpperLeg", "Left Leg" } },
+    { label = "R.Leg", names = { "RightUpperLeg", "Right Leg" } },
+}
+
 local state = {
     aimEnabled = false,
     aimUseMouse = true,
@@ -15,9 +25,11 @@ local state = {
     aimRange = 250,
     aimSmoothing = 18,
     aimGain = 35,
+    aimPartIndex = 1,
     triggerEnabled = false,
     triggerRange = 80,
     triggerFov = 30,
+    triggerDelay = 100,
     espEnabled = false,
     espRange = 500,
     showTeammates = true,
@@ -26,7 +38,7 @@ local state = {
 local ENEMY_COLOR = Color3.fromRGB(255, 70, 70)
 local TEAM_COLOR = Color3.fromRGB(70, 255, 120)
 
--- executor mouse-move function (true on most PC executors)
+-- executor mouse-move function (true on Xeno PC)
 local hasMouseMoveRel = type(mousemoverel) == "function"
 
 --------------------------------------------------------------------
@@ -49,9 +61,52 @@ local function getAimPart(player)
     if not char then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return nil end
+
+    local option = AIM_PART_OPTIONS[state.aimPartIndex] or AIM_PART_OPTIONS[1]
+    for _, partName in ipairs(option.names) do
+        local p = char:FindFirstChild(partName)
+        if p and p:IsA("BasePart") then
+            return p
+        end
+    end
+
     local head = char:FindFirstChild("Head")
     if head then return head end
     return char:FindFirstChild("HumanoidRootPart")
+end
+
+--------------------------------------------------------------------
+-- line of sight (only visible enemies; ignores ESP)
+--------------------------------------------------------------------
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local function isVisible(part, char)
+    local cam = workspace.CurrentCamera
+    if not cam then return false end
+
+    local origin = cam.CFrame.Position
+    local delta = part.Position - origin
+    local dist = delta.Magnitude
+    if dist < 2 then return true end
+
+    local exclude = {}
+    if LocalPlayer.Character then
+        exclude[#exclude + 1] = LocalPlayer.Character
+    end
+    if char then
+        exclude[#exclude + 1] = char
+    end
+    rayParams.FilterDescendantsInstances = exclude
+
+    local hit = workspace:Raycast(origin, delta, rayParams)
+    if not hit then return true end
+
+    local inst = hit.Instance
+    if not inst then return true end
+    -- invisible / non-solid decoration doesn't block sight
+    return inst.Transparency >= 0.9 or not inst.CanCollide
 end
 
 --------------------------------------------------------------------
@@ -145,7 +200,7 @@ end
 RunService.RenderStepped:Connect(updateEsp)
 
 --------------------------------------------------------------------
--- target search (shared by aimbot + triggerbot)
+-- target search (shared by aimbot + triggerbot) — visible only
 --------------------------------------------------------------------
 local function findTarget(maxFovPx, maxRange)
     local cam = workspace.CurrentCamera
@@ -166,7 +221,7 @@ local function findTarget(maxFovPx, maxRange)
                     local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
                     if onScreen and screenPos.Z > 0 then
                         local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-                        if d < bestDist then
+                        if d < bestDist and isVisible(part, player.Character) then
                             bestDist = d
                             bestPart = part
                         end
@@ -182,7 +237,7 @@ end
 --------------------------------------------------------------------
 -- Aimbot
 --------------------------------------------------------------------
--- Method 1: real mouse movement (mousemoverel) — like Soluna's aimbot
+-- Method 1: real mouse movement (mousemoverel) — Xeno PC
 local function mouseAimStep()
     if not state.aimEnabled then return end
     if not (state.aimUseMouse and hasMouseMoveRel) then return end
@@ -272,7 +327,7 @@ task.spawn(function()
                 mouseDown()
                 task.wait(0.025)
                 mouseUp()
-                nextShot = os.clock() + 0.06
+                nextShot = os.clock() + state.triggerDelay / 1000
             end
         end
     end
@@ -290,12 +345,12 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local PANEL_W = 260
-local PANEL_H = 456
+local PANEL_H = 538
 local TITLE_H = 32
 
 local panel = Instance.new("Frame")
 panel.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
-panel.Position = UDim2.new(0, 12, 0.5, -228)
+panel.Position = UDim2.new(0, 12, 0.5, -269)
 panel.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 panel.BorderSizePixel = 0
 panel.Parent = gui
@@ -509,24 +564,55 @@ local function makeSlider(y, name, stateKey, min, max, step, suffix)
     return track
 end
 
+local function makeCycleButton(y, renderFn)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -24, 0, 32)
+    b.Position = UDim2.fromOffset(12, y)
+    b.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 13
+    b.Parent = content
+
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 8)
+    c.Parent = b
+
+    renderFn(b)
+    return b
+end
+
 makeToggle(2, "Aimbot", "aimEnabled")
 makeSlider(38, "Aim FOV", "aimFov", 20, 600, 5, "px")
 makeSlider(74, "Aim Range", "aimRange", 20, 600, 10, " studs")
 makeSlider(110, "Smoothing", "aimSmoothing", 1, 40, 1, "")
 makeSlider(146, "Aim Gain", "aimGain", 5, 100, 5, "%")
 
-makeToggle(182, "Triggerbot", "triggerEnabled")
-makeSlider(218, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
-makeSlider(254, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
+local aimPartBtn = makeCycleButton(182, function(b)
+    local function render()
+        local opt = AIM_PART_OPTIONS[state.aimPartIndex] or AIM_PART_OPTIONS[1]
+        b.Text = "Aim part: " .. opt.label .. "  (click to cycle)"
+    end
+    render()
+    b.MouseButton1Click:Connect(function()
+        state.aimPartIndex = (state.aimPartIndex % #AIM_PART_OPTIONS) + 1
+        render()
+    end)
+end)
 
-makeToggle(290, "ESP", "espEnabled")
-makeSlider(326, "ESP Range", "espRange", 50, 1000, 10, " studs")
-makeToggle(362, "Show teammates", "showTeammates")
+makeToggle(220, "Triggerbot", "triggerEnabled")
+makeSlider(258, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
+makeSlider(294, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
+makeSlider(330, "Trigger Delay", "triggerDelay", 20, 500, 10, "ms")
+
+makeToggle(366, "ESP", "espEnabled")
+makeSlider(404, "ESP Range", "espRange", 50, 1000, 10, " studs")
+makeToggle(440, "Show teammates", "showTeammates")
 
 -- aim method status / switcher
 local methodBtn = Instance.new("TextButton")
 methodBtn.Size = UDim2.new(1, -24, 0, 20)
-methodBtn.Position = UDim2.fromOffset(12, 396)
+methodBtn.Position = UDim2.fromOffset(12, 478)
 methodBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
 methodBtn.Text = ""
 methodBtn.Font = Enum.Font.Gotham
