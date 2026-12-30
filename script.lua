@@ -1,19 +1,18 @@
---[[ Rivals — ESP + Aimbot + Silent Aim + Triggerbot + Rapid Fire / No Recoil / No Spread  (v7)
+--[[ Rivals — ESP + Aimbot + Silent Aim + Triggerbot  (v8)
      Load with: loadstring(game:HttpGet("https://raw.githubusercontent.com/lastg-code/dwd/refs/heads/main/script.lua", true))()
 
-     v7 crash fixes:
-       * Never require Rivals' PlayerScripts controllers (that caused the infinite
-         "Cannot require a RobloxScript module" error spam and the memory blow-up).
-       * ItemLibrary is required at most ONCE; if it fails, weapon mods quietly do nothing.
-       * Rapid Fire no longer forces 0.02s cooldowns (50 shots/sec flooded effects);
-         it now caps at ~2x fire rate with a 0.07s floor.
-       * Prediction uses a Lead slider instead of reading FighterController.
+     v8: REMOVED Rapid Fire / No Recoil / No Spread.
+         Those edited Rivals' live ItemLibrary tables. That corrupted the game's
+         controller state (could only walk, no slide, guns unresponsive) and the
+         library require is also what triggered the "Cannot require a RobloxScript
+         module" error flood under Xeno. They cannot be done safely from Xeno, so
+         the script no longer requires, reads or writes any game module or data.
+         Everything left is purely client-side: ESP, aimbot, silent aim, triggerbot.
 ]]
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -48,61 +47,12 @@ local state = {
     espRange = 500,
     showTeammates = true,
     ignoreFriends = true,
-    rapidFire = false,
-    noRecoil = false,
-    noSpread = false,
 }
 
 local ENEMY_COLOR = Color3.fromRGB(255, 70, 70)
 local TEAM_COLOR = Color3.fromRGB(70, 255, 120)
 
 local hasMouseMoveRel = type(mousemoverel) == "function"
-
---------------------------------------------------------------------
--- game modules (Rivals internals)
---
--- IMPORTANT: never require anything under PlayerScripts (FighterController,
--- MechanicsController, PlayerDataController, ...). From an executor thread
--- those modules fail with "Cannot require a RobloxScript module from a
--- non RobloxScript context", and retrying re-runs their code every time,
--- flooding the console and leaking memory until the client crashes.
---
--- ItemLibrary is plain data on ReplicatedStorage, so it is tried exactly
--- once. If it fails we simply run without the weapon-mod features.
---------------------------------------------------------------------
-local itemLibraryCache = nil
-local itemLibraryTried = false
-
-local function getItemLibrary()
-    if itemLibraryTried then return itemLibraryCache end
-    itemLibraryTried = true
-
-    local ok, res = pcall(function()
-        local modules = ReplicatedStorage:FindFirstChild("Modules")
-        local module = modules and modules:FindFirstChild("ItemLibrary")
-        if not module or not module:IsA("ModuleScript") then return nil end
-        return require(module)
-    end)
-
-    if ok and type(res) == "table" then
-        itemLibraryCache = res
-        return res
-    end
-    itemLibraryCache = nil
-    return nil
-end
-
-local function statRoots()
-    local lib = getItemLibrary()
-    if type(lib) ~= "table" then return nil end
-    local roots = { lib }
-    for _, key in ipairs({ "Items", "Weapons", "Info", "Data", "Library" }) do
-        if type(lib[key]) == "table" then
-            roots[#roots + 1] = lib[key]
-        end
-    end
-    return roots
-end
 
 --------------------------------------------------------------------
 -- teammate detection (Rivals uses the "TeamID" attribute)
@@ -586,125 +536,6 @@ task.spawn(function()
 end)
 
 --------------------------------------------------------------------
--- Weapon mods: Rapid Fire / No Recoil / No Spread (ItemLibrary stats)
---------------------------------------------------------------------
-local originalStatValues = setmetatable({}, { __mode = "k" })
-local modsEverUsed = false
-
-local RAPID_FACTOR = 0.5     -- cooldown multiplier while Rapid Fire is on
-local RAPID_MIN = 0.07       -- never go below 70 ms (prevents effect/remote flooding)
-
-local function keyLower(k)
-    return string.lower(tostring(k))
-end
-
-local function isRapidKey(k)
-    local s = keyLower(k)
-    if s:find("reload", 1, true) or s:find("equip", 1, true)
-        or s:find("aim", 1, true) or s:find("draw", 1, true) then
-        return false
-    end
-    return s:find("cooldown", 1, true) ~= nil
-        or s:find("firedelay", 1, true) ~= nil
-        or s:find("shotdelay", 1, true) ~= nil
-        or s:find("fireinterval", 1, true) ~= nil
-        or s:find("shotinterval", 1, true) ~= nil
-end
-
-local function isRecoilKey(k)
-    local s = keyLower(k)
-    return s:find("recoil", 1, true) ~= nil
-        or s:find("kick", 1, true) ~= nil
-        or s:find("shake", 1, true) ~= nil
-        or s:find("camerasway", 1, true) ~= nil
-end
-
-local function isSpreadKey(k)
-    local s = keyLower(k)
-    return s:find("spread", 1, true) ~= nil
-        or s:find("bloom", 1, true) ~= nil
-        or s:find("inaccura", 1, true) ~= nil
-        or s:find("deviation", 1, true) ~= nil
-        or s:find("scatter", 1, true) ~= nil
-        or s:find("dispersion", 1, true) ~= nil
-end
-
-local function applyWeaponStats()
-    local roots = statRoots()
-    if not roots then return end
-
-    for _, root in ipairs(roots) do
-        for _, stats in pairs(root) do
-            if type(stats) == "table" then
-                local orig = originalStatValues[stats]
-
-                for key, value in pairs(stats) do
-                    if type(value) == "number" then
-                        local origKey = keyLower(key)
-                        local saved = orig and orig[origKey]
-
-                        if saved == nil then
-                            saved = { key = key, value = value }
-                            if orig == nil then
-                                orig = {}
-                                originalStatValues[stats] = orig
-                            end
-                            orig[origKey] = saved
-                        end
-
-                        local base = saved.value
-                        local target = nil
-
-                        if state.rapidFire and base > 0 and isRapidKey(key) then
-                            target = math.max(base * RAPID_FACTOR, math.min(base, RAPID_MIN))
-                        elseif state.noRecoil and isRecoilKey(key) then
-                            target = 0
-                        elseif state.noSpread and isSpreadKey(key) then
-                            target = 0
-                        end
-
-                        if target == nil then
-                            target = base
-                        end
-
-                        if stats[saved.key] ~= target then
-                            pcall(function() stats[saved.key] = target end)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
--- Weapon-mod buttons call this too, so the change applies immediately.
-local function onWeaponModToggle()
-    modsEverUsed = true
-    task.spawn(function()
-        pcall(applyWeaponStats)
-    end)
-end
-
--- Keep stats applied (the game can refresh ItemLibrary tables) and restore
--- originals once every mod is switched off. Stops touching the library
--- entirely if it could not be loaded.
-task.spawn(function()
-    while true do
-        task.wait(1.5)
-        if modsEverUsed then
-            if state.rapidFire or state.noRecoil or state.noSpread then
-                pcall(applyWeaponStats)
-            elseif itemLibraryCache ~= nil then
-                pcall(applyWeaponStats) -- all off: restores original values once
-                modsEverUsed = false
-            else
-                modsEverUsed = false
-            end
-        end
-    end
-end)
-
---------------------------------------------------------------------
 -- UI
 --------------------------------------------------------------------
 local gui = Instance.new("ScreenGui")
@@ -951,121 +782,4 @@ local function makeCycleButton(y, renderFn)
     b.Parent = content
 
     local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, 8)
-    c.Parent = b
-
-    renderFn(b)
-    return b
-end
-
-local function makeSmallButton(y, text, onClick)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, -24, 0, 22)
-    b.Position = UDim2.fromOffset(12, y)
-    b.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
-    b.Text = text
-    b.Font = Enum.Font.Gotham
-    b.TextSize = 12
-    b.TextColor3 = Color3.fromRGB(180, 180, 180)
-    b.Parent = content
-
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, 6)
-    c.Parent = b
-
-    b.MouseButton1Click:Connect(onClick)
-    return b
-end
-
--- Layout cursor: every control gets the next free row, so adding/removing
--- controls can never overlap or run outside the scroll canvas.
-local cy = 4
-local function row(h)
-    local y = cy
-    cy = cy + h
-    return y
-end
-
-makeToggle(row(36), "Aimbot", "aimEnabled")
-makeSlider(row(38), "Aim FOV", "aimFov", 20, 600, 5, "px")
-makeSlider(row(38), "Aim Range", "aimRange", 20, 600, 10, " studs")
-makeSlider(row(38), "Smoothing", "aimSmoothing", 1, 40, 1, "")
-makeSlider(row(38), "Aim Gain", "aimGain", 5, 100, 5, "%")
-
-makeCycleButton(row(36), function(b)
-    local function render()
-        local opt = AIM_PART_OPTIONS[state.aimPartIndex] or AIM_PART_OPTIONS[1]
-        b.Text = "Aim part: " .. opt.label .. "  (click to cycle)"
-    end
-    render()
-    b.MouseButton1Click:Connect(function()
-        state.aimPartIndex = (state.aimPartIndex % #AIM_PART_OPTIONS) + 1
-        render()
-    end)
-end)
-
-makeToggle(row(36), "Prediction", "prediction")
-makeSlider(row(38), "Prediction lead", "leadMs", 0, 400, 10, "ms")
-
-makeToggle(row(36), "Silent Aim", "silentEnabled")
-makeSlider(row(38), "Silent FOV", "silentFov", 10, 400, 5, "px")
-makeSlider(row(38), "Silent Range", "silentRange", 20, 600, 10, " studs")
-
-makeToggle(row(36), "Triggerbot", "triggerEnabled")
-makeSlider(row(38), "Trigger Range", "triggerRange", 10, 300, 5, " studs")
-makeSlider(row(38), "Trigger FOV", "triggerFov", 5, 120, 1, "px")
-makeSlider(row(38), "Trigger Delay", "triggerDelay", 20, 500, 10, "ms")
-
-makeToggle(row(36), "ESP", "espEnabled")
-makeSlider(row(38), "ESP Range", "espRange", 50, 1000, 10, " studs")
-makeToggle(row(36), "Show teammates", "showTeammates")
-makeToggle(row(36), "Ignore friends", "ignoreFriends")
-
-makeToggle(row(36), "Rapid Fire", "rapidFire", onWeaponModToggle)
-makeToggle(row(36), "No Recoil", "noRecoil", onWeaponModToggle)
-makeToggle(row(36), "No Spread", "noSpread", onWeaponModToggle)
-
-local function renderMethod()
-    if not hasMouseMoveRel then
-        state.aimUseMouse = false
-        return "Aim method: camera (no mousemoverel)"
-    end
-    return state.aimUseMouse
-        and "Aim method: mouse (click to switch)"
-        or "Aim method: camera (click to switch)"
-end
-
-local methodBtn
-methodBtn = makeSmallButton(row(26), renderMethod(), function()
-    if hasMouseMoveRel then
-        state.aimUseMouse = not state.aimUseMouse
-        methodBtn.Text = renderMethod()
-    end
-end)
-
-local function dumpTeamInfo()
-    warn("==== [MyScript] team dump ====")
-    for _, p in ipairs(Players:GetPlayers()) do
-        local bits = {}
-        bits[#bits + 1] = "name=" .. p.Name
-        bits[#bits + 1] = "TeamID=" .. tostring(p:GetAttribute("TeamID"))
-        bits[#bits + 1] = "team=" .. tostring(p.Team and p.Team.Name)
-
-        local char = p.Character
-        if char then
-            local names = {}
-            for _, d in ipairs(char:GetChildren()) do
-                if d.Name:find("Hitbox", 1, true) or d.Name == "Head" or d.Name == "HumanoidRootPart" then
-                    names[#names + 1] = d.Name
-                end
-            end
-            bits[#bits + 1] = "hitparts=" .. table.concat(names, ",")
-        end
-
-        warn("[MyScript] " .. table.concat(bits, " | "))
-    end
-end
-
-makeSmallButton(row(26), "Dump team info -> console", dumpTeamInfo)
-
-content.CanvasSize = UDim2.new(0, 0, 0, cy + 8)
+    c.CornerRadius = UDim.new(0,
