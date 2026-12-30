@@ -255,10 +255,15 @@ end)
 local gui = Instance.new("ScreenGui")
 gui.Name = "MyScriptUI"
 gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
 gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
+local PANEL_W = 260
+local PANEL_H = 410
+local TITLE_H = 32
+
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(260, 410)
+panel.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
 panel.Position = UDim2.new(0, 12, 0.5, -205)
 panel.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 panel.BorderSizePixel = 0
@@ -268,15 +273,89 @@ local panelCorner = Instance.new("UICorner")
 panelCorner.CornerRadius = UDim.new(0, 10)
 panelCorner.Parent = panel
 
+-- title bar (drag handle)
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, TITLE_H)
+titleBar.BackgroundTransparency = 1
+titleBar.Parent = panel
+
 local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, 0, 0, 30)
+title.Size = UDim2.new(1, -40, 1, 0)
+title.Position = UDim2.fromOffset(12, 0)
 title.BackgroundTransparency = 1
+title.TextXAlignment = Enum.TextXAlignment.Left
 title.Text = "Rivals — Menu"
 title.TextColor3 = Color3.fromRGB(255, 255, 255)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
-title.Parent = panel
+title.Parent = titleBar
 
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(24, 24)
+minBtn.Position = UDim2.new(1, -30, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
+minBtn.Text = "–"
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.Parent = titleBar
+
+local minCorner = Instance.new("UICorner")
+minCorner.CornerRadius = UDim.new(0, 6)
+minCorner.Parent = minBtn
+
+local content = Instance.new("Frame")
+content.Size = UDim2.new(1, 0, 1, -TITLE_H)
+content.Position = UDim2.fromOffset(0, TITLE_H)
+content.BackgroundTransparency = 1
+content.Parent = panel
+
+-- drag the panel by its title bar
+local dragOffset = nil
+
+titleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragOffset = Vector2.new(
+            input.Position.X - panel.AbsolutePosition.X,
+            input.Position.Y - panel.AbsolutePosition.Y
+        )
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragOffset
+        and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+        panel.Position = UDim2.fromOffset(
+            input.Position.X - dragOffset.X,
+            input.Position.Y - dragOffset.Y
+        )
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragOffset = nil
+    end
+end)
+
+-- minimize / restore
+local minimized = false
+
+local function setMinimized(v)
+    minimized = v
+    content.Visible = not v
+    panel.Size = UDim2.fromOffset(PANEL_W, v and TITLE_H or PANEL_H)
+    minBtn.Text = v and "+" or "–"
+end
+
+minBtn.MouseButton1Click:Connect(function()
+    setMinimized(not minimized)
+end)
+
+-- controls
 local function makeToggle(y, name, stateKey)
     local b = Instance.new("TextButton")
     b.Size = UDim2.new(1, -24, 0, 32)
@@ -285,7 +364,7 @@ local function makeToggle(y, name, stateKey)
     b.TextColor3 = Color3.fromRGB(255, 255, 255)
     b.Font = Enum.Font.GothamBold
     b.TextSize = 13
-    b.Parent = panel
+    b.Parent = content
 
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, 8)
@@ -317,7 +396,7 @@ local function makeSlider(y, name, stateKey, min, max, step, suffix)
     label.Font = Enum.Font.Gotham
     label.TextSize = 12
     label.TextColor3 = Color3.fromRGB(220, 220, 220)
-    label.Parent = panel
+    label.Parent = content
 
     local track = Instance.new("TextButton")
     track.Size = UDim2.new(1, -24, 0, 8)
@@ -325,7 +404,7 @@ local function makeSlider(y, name, stateKey, min, max, step, suffix)
     track.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
     track.Text = ""
     track.AutoButtonColor = false
-    track.Parent = panel
+    track.Parent = content
 
     local tc = Instance.new("UICorner")
     tc.CornerRadius = UDim.new(1, 0)
@@ -399,15 +478,15 @@ local function makeSlider(y, name, stateKey, min, max, step, suffix)
     return track
 end
 
-makeToggle(30, "Aimbot", "aimEnabled")
-makeSlider(68, "Aim FOV", "aimFov", 20, 600, 5, "px")
-makeSlider(104, "Aim Range", "aimRange", 20, 600, 10, " studs")
-makeSlider(140, "Smoothing", "aimSmoothing", 1, 40, 1, "")
+makeToggle(2, "Aimbot", "aimEnabled")
+makeSlider(38, "Aim FOV", "aimFov", 20, 600, 5, "px")
+makeSlider(74, "Aim Range", "aimRange", 20, 600, 10, " studs")
+makeSlider(110, "Smoothing", "aimSmoothing", 1, 40, 1, "")
 
-makeToggle(176, "Triggerbot", "triggerEnabled")
-makeSlider(214, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
-makeSlider(250, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
+makeToggle(146, "Triggerbot", "triggerEnabled")
+makeSlider(182, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
+makeSlider(218, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
 
-makeToggle(286, "ESP", "espEnabled")
-makeSlider(324, "ESP Range", "espRange", 50, 1000, 10, " studs")
-makeToggle(360, "Show teammates", "showTeammates")
+makeToggle(254, "ESP", "espEnabled")
+makeSlider(290, "ESP Range", "espRange", 50, 1000, 10, " studs")
+makeToggle(326, "Show teammates", "showTeammates")
