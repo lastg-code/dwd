@@ -1,113 +1,196 @@
---[[ MyScript v2 — adjustable speed + fly
+--[[ Rivals — ESP + Aimbot (client-side, standalone)
      Load with: loadstring(game:HttpGet("https://raw.githubusercontent.com/lastg-code/dwd/refs/heads/main/script.lua", true))()
 ]]
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 
-local SPEED_MIN, SPEED_MAX = 16, 200
-local FLY_SPEED = 60
+-- tweak these
+local FOV = 220            -- aimbot radius in pixels around the crosshair
+local AIM_SMOOTHING = 18   -- higher = snappier (try 8-30)
+local SHOW_TEAMMATES = true
 
 local state = {
-    speedEnabled = false,
-    speed = 32,
-    flyEnabled = false,
+    espEnabled = false,
+    aimEnabled = false,
 }
 
 --------------------------------------------------------------------
--- helpers
+-- target helpers
 --------------------------------------------------------------------
-local function getHumanoid()
-    local char = LocalPlayer.Character
+local function isEnemy(player)
+    if player == LocalPlayer then return false end
+    if not SHOW_TEAMMATES and player.Team and LocalPlayer.Team
+        and player.Team == LocalPlayer.Team then
+        return false
+    end
+    return true
+end
+
+local function isTeammate(player)
+    return player ~= LocalPlayer and player.Team and LocalPlayer.Team
+        and player.Team == LocalPlayer.Team
+end
+
+local function getAimPart(player)
+    local char = player.Character
     if not char then return nil end
-    return char:FindFirstChildOfClass("Humanoid")
-end
-
-local function applySpeed()
-    local hum = getHumanoid()
-    if hum then
-        hum.WalkSpeed = state.speedEnabled and state.speed or 16
-    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    local head = char:FindFirstChild("Head")
+    if head then return head end
+    return char:FindFirstChild("HumanoidRootPart")
 end
 
 --------------------------------------------------------------------
--- fly
+-- ESP
 --------------------------------------------------------------------
-local flyBV, flyGyro
+local ENEMY_COLOR = Color3.fromRGB(255, 70, 70)
+local TEAM_COLOR = Color3.fromRGB(70, 255, 120)
 
-local function setFly(on)
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+local espObjects = {}
 
-    if flyBV then flyBV:Destroy(); flyBV = nil end
-    if flyGyro then flyGyro:Destroy(); flyGyro = nil end
-
-    if not (hrp and hum) then return end
-
-    if not on then
-        hum.PlatformStand = false
-        return
-    end
-
-    hum.PlatformStand = true
-
-    flyBV = Instance.new("BodyVelocity")
-    flyBV.Name = "MyFlyVelocity"
-    flyBV.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
-    flyBV.P = 12500
-    flyBV.Velocity = Vector3.zero
-    flyBV.Parent = hrp
-
-    flyGyro = Instance.new("BodyGyro")
-    flyGyro.Name = "MyFlyGyro"
-    flyGyro.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
-    flyGyro.P = 10000
-    flyGyro.D = 500
-    flyGyro.CFrame = hrp.CFrame
-    flyGyro.Parent = hrp
+local function clearEsp(player)
+    local e = espObjects[player]
+    if not e then return end
+    if e.highlight then e.highlight:Destroy() end
+    if e.billboard then e.billboard:Destroy() end
+    espObjects[player] = nil
 end
 
-RunService.RenderStepped:Connect(function()
-    if not state.flyEnabled then return end
+local function createEsp(player, char, part)
+    local hl = Instance.new("Highlight")
+    hl.Name = "MyScript_ESP"
+    hl.FillTransparency = 0.45
+    hl.OutlineTransparency = 0
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = char
+    hl.Parent = char
 
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "MyScript_ESP_Label"
+    bb.Size = UDim2.fromOffset(180, 28)
+    bb.StudsOffset = Vector3.new(0, 2.2, 0)
+    bb.AlwaysOnTop = true
+    bb.Adornee = part
+
+    local txt = Instance.new("TextLabel")
+    txt.Size = UDim2.fromScale(1, 1)
+    txt.BackgroundTransparency = 1
+    txt.Font = Enum.Font.GothamBold
+    txt.TextSize = 14
+    txt.TextStrokeTransparency = 0
+    txt.TextColor3 = Color3.fromRGB(255, 255, 255)
+    txt.Parent = bb
+
+    bb.Parent = char
+
+    espObjects[player] = {
+        char = char,
+        highlight = hl,
+        billboard = bb,
+        label = txt,
+    }
+    return espObjects[player]
+end
+
+local function updateEsp()
+    -- remove stale ones first
+    local stale = {}
+    for player, e in pairs(espObjects) do
+        if not state.espEnabled
+            or player.Character ~= e.char
+            or not getAimPart(player) then
+            stale[#stale + 1] = player
+        end
+    end
+    for _, player in ipairs(stale) do
+        clearEsp(player)
+    end
+
+    if not state.espEnabled then return end
+
     local cam = workspace.CurrentCamera
-    if not (hrp and cam and flyBV and flyGyro) then return end
 
-    local dir = Vector3.zero
-    if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir += Vector3.new(0, 0, -1) end
-    if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir += Vector3.new(0, 0, 1) end
-    if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir += Vector3.new(-1, 0, 0) end
-    if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir += Vector3.new(1, 0, 0) end
-    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir += Vector3.new(0, 1, 0) end
-    if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir += Vector3.new(0, -1, 0) end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isEnemy(player) then
+            local char = player.Character
+            local part = getAimPart(player)
+            if char and part then
+                local e = espObjects[player]
+                if not e then
+                    e = createEsp(player, char, part)
+                end
 
-    local move = cam.CFrame.Rotation * dir
-    if move.Magnitude > 0 then
-        move = move.Unit
+                e.highlight.FillColor = isTeammate(player)
+                    and TEAM_COLOR or ENEMY_COLOR
+
+                local dist = 0
+                if cam then
+                    dist = math.floor((cam.CFrame.Position - part.Position).Magnitude)
+                end
+                e.label.Text = string.format("%s  [%dm]", player.DisplayName, dist)
+            end
+        else
+            clearEsp(player)
+        end
     end
-
-    flyBV.Velocity = move * FLY_SPEED
-    flyGyro.CFrame = cam.CFrame.Rotation
-end)
+end
 
 --------------------------------------------------------------------
--- respawn handling
+-- Aimbot
 --------------------------------------------------------------------
-LocalPlayer.CharacterAdded:Connect(function(char)
-    char:WaitForChild("Humanoid", 5)
-    char:WaitForChild("HumanoidRootPart", 5)
-    task.wait(0.15)
-    applySpeed()
-    if state.flyEnabled then
-        setFly(true)
+local function getBestTarget()
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+
+    local bestPart, bestDist = nil, FOV
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isEnemy(player) then
+            local part = getAimPart(player)
+            if part then
+                local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+                if onScreen and screenPos.Z > 0 then
+                    local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        bestPart = part
+                    end
+                end
+            end
+        end
     end
-end)
+
+    return bestPart
+end
+
+local function aimStep(dt)
+    if not state.aimEnabled then return end
+
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local target = getBestTarget()
+    if not target then return end
+
+    local desired = CFrame.lookAt(cam.CFrame.Position, target.Position)
+    local alpha = 1 - math.exp(-AIM_SMOOTHING * dt)
+    cam.CFrame = cam.CFrame:Lerp(desired, alpha)
+end
+
+RunService:BindToRenderStep(
+    "MyScript_Aim",
+    Enum.RenderPriority.Camera.Value + 1,
+    aimStep
+)
+
+RunService.RenderStepped:Connect(updateEsp)
 
 --------------------------------------------------------------------
 -- UI
@@ -118,8 +201,8 @@ gui.ResetOnSpawn = false
 gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(220, 168)
-panel.Position = UDim2.new(0, 12, 0.5, -84)
+panel.Size = UDim2.fromOffset(220, 140)
+panel.Position = UDim2.new(0, 12, 0.5, -70)
 panel.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 panel.BorderSizePixel = 0
 panel.Parent = gui
@@ -131,105 +214,15 @@ panelCorner.Parent = panel
 local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, 0, 0, 28)
 title.BackgroundTransparency = 1
-title.Text = "MyScript"
+title.Text = "Rivals"
 title.TextColor3 = Color3.fromRGB(255, 255, 255)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
 title.Parent = panel
 
-local speedLabel = Instance.new("TextLabel")
-speedLabel.Size = UDim2.new(1, -24, 0, 18)
-speedLabel.Position = UDim2.fromOffset(12, 30)
-speedLabel.BackgroundTransparency = 1
-speedLabel.TextXAlignment = Enum.TextXAlignment.Left
-speedLabel.Text = "Speed: " .. state.speed
-speedLabel.TextColor3 = Color3.fromRGB(220, 220, 220)
-speedLabel.Font = Enum.Font.Gotham
-speedLabel.TextSize = 13
-speedLabel.Parent = panel
-
--- slider
-local track = Instance.new("TextButton")
-track.Size = UDim2.new(1, -24, 0, 10)
-track.Position = UDim2.fromOffset(12, 54)
-track.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
-track.Text = ""
-track.AutoButtonColor = false
-track.Parent = panel
-
-local trackCorner = Instance.new("UICorner")
-trackCorner.CornerRadius = UDim.new(1, 0)
-trackCorner.Parent = track
-
-local fill = Instance.new("Frame")
-fill.Size = UDim2.fromScale(0, 1)
-fill.BackgroundColor3 = Color3.fromRGB(90, 170, 255)
-fill.BorderSizePixel = 0
-fill.Parent = track
-
-local fillCorner = Instance.new("UICorner")
-fillCorner.CornerRadius = UDim.new(1, 0)
-fillCorner.Parent = fill
-
-local knob = Instance.new("Frame")
-knob.AnchorPoint = Vector2.new(0.5, 0.5)
-knob.Size = UDim2.fromOffset(16, 16)
-knob.Position = UDim2.new(0, 0, 0.5, 0)
-knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-knob.BorderSizePixel = 0
-knob.ZIndex = 2
-knob.Parent = track
-
-local knobCorner = Instance.new("UICorner")
-knobCorner.CornerRadius = UDim.new(1, 0)
-knobCorner.Parent = knob
-
-local function setSpeedValue(value)
-    value = math.clamp(math.floor(value + 0.5), SPEED_MIN, SPEED_MAX)
-    state.speed = value
-
-    local frac = (value - SPEED_MIN) / (SPEED_MAX - SPEED_MIN)
-    fill.Size = UDim2.fromScale(frac, 1)
-    knob.Position = UDim2.new(frac, 0, 0.5, 0)
-    speedLabel.Text = "Speed: " .. value
-
-    applySpeed()
-end
-
-local dragging = false
-
-local function updateFromX(x)
-    local frac = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
-    setSpeedValue(SPEED_MIN + frac * (SPEED_MAX - SPEED_MIN))
-end
-
-track.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        updateFromX(input.Position.X)
-    end
-end)
-
-UserInputService.InputChanged:Connect(function(input)
-    if dragging
-        and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
-        updateFromX(input.Position.X)
-    end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = false
-    end
-end)
-
--- buttons
 local function makeButton(text, y)
     local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, -24, 0, 34)
+    b.Size = UDim2.new(1, -24, 0, 36)
     b.Position = UDim2.fromOffset(12, y)
     b.BackgroundColor3 = Color3.fromRGB(55, 55, 55)
     b.Text = text
@@ -245,26 +238,22 @@ local function makeButton(text, y)
     return b
 end
 
-local speedBtn = makeButton("Speed: OFF", 78)
-local flyBtn = makeButton("Fly: OFF", 120)
+local espBtn = makeButton("ESP: OFF", 36)
+local aimBtn = makeButton("Aimbot: OFF", 82)
 
-speedBtn.MouseButton1Click:Connect(function()
-    state.speedEnabled = not state.speedEnabled
-    speedBtn.Text = state.speedEnabled and "Speed: ON" or "Speed: OFF"
-    speedBtn.BackgroundColor3 = state.speedEnabled
+espBtn.MouseButton1Click:Connect(function()
+    state.espEnabled = not state.espEnabled
+    espBtn.Text = state.espEnabled and "ESP: ON" or "ESP: OFF"
+    espBtn.BackgroundColor3 = state.espEnabled
         and Color3.fromRGB(60, 150, 90)
         or Color3.fromRGB(55, 55, 55)
-    applySpeed()
+    updateEsp()
 end)
 
-flyBtn.MouseButton1Click:Connect(function()
-    state.flyEnabled = not state.flyEnabled
-    flyBtn.Text = state.flyEnabled and "Fly: ON" or "Fly: OFF"
-    flyBtn.BackgroundColor3 = state.flyEnabled
+aimBtn.MouseButton1Click:Connect(function()
+    state.aimEnabled = not state.aimEnabled
+    aimBtn.Text = state.aimEnabled and "Aimbot: ON" or "Aimbot: OFF"
+    aimBtn.BackgroundColor3 = state.aimEnabled
         and Color3.fromRGB(60, 150, 90)
         or Color3.fromRGB(55, 55, 55)
-    setFly(state.flyEnabled)
 end)
-
--- keep the UI in sync with the default state
-setSpeedValue(state.speed)
