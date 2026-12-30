@@ -1,5 +1,13 @@
---[[ Rivals — ESP + Aimbot + Silent Aim + Triggerbot + Rapid Fire / No Recoil / No Spread
+--[[ Rivals — ESP + Aimbot + Silent Aim + Triggerbot + Rapid Fire / No Recoil / No Spread  (v7)
      Load with: loadstring(game:HttpGet("https://raw.githubusercontent.com/lastg-code/dwd/refs/heads/main/script.lua", true))()
+
+     v7 crash fixes:
+       * Never require Rivals' PlayerScripts controllers (that caused the infinite
+         "Cannot require a RobloxScript module" error spam and the memory blow-up).
+       * ItemLibrary is required at most ONCE; if it fails, weapon mods quietly do nothing.
+       * Rapid Fire no longer forces 0.02s cooldowns (50 shots/sec flooded effects);
+         it now caps at ~2x fire rate with a 0.07s floor.
+       * Prediction uses a Lead slider instead of reading FighterController.
 ]]
 
 local Players = game:GetService("Players")
@@ -28,6 +36,7 @@ local state = {
     aimGain = 35,
     aimPartIndex = 1,
     prediction = true,
+    leadMs = 120,
     silentEnabled = false,
     silentFov = 150,
     silentRange = 200,
@@ -51,34 +60,35 @@ local hasMouseMoveRel = type(mousemoverel) == "function"
 
 --------------------------------------------------------------------
 -- game modules (Rivals internals)
+--
+-- IMPORTANT: never require anything under PlayerScripts (FighterController,
+-- MechanicsController, PlayerDataController, ...). From an executor thread
+-- those modules fail with "Cannot require a RobloxScript module from a
+-- non RobloxScript context", and retrying re-runs their code every time,
+-- flooding the console and leaking memory until the client crashes.
+--
+-- ItemLibrary is plain data on ReplicatedStorage, so it is tried exactly
+-- once. If it fails we simply run without the weapon-mod features.
 --------------------------------------------------------------------
-local controllerCache = nil
 local itemLibraryCache = nil
-
-local function getController()
-    if controllerCache then return controllerCache end
-    local scripts = LocalPlayer:FindFirstChild("PlayerScripts")
-    local controllers = scripts and scripts:FindFirstChild("Controllers")
-    local module = controllers and controllers:FindFirstChild("FighterController")
-    if not module then return nil end
-    local ok, res = pcall(require, module)
-    if ok and res then
-        controllerCache = res
-        return res
-    end
-    return nil
-end
+local itemLibraryTried = false
 
 local function getItemLibrary()
-    if itemLibraryCache then return itemLibraryCache end
-    local modules = ReplicatedStorage:FindFirstChild("Modules")
-    local module = modules and modules:FindFirstChild("ItemLibrary")
-    if not module then return nil end
-    local ok, res = pcall(require, module)
-    if ok and res then
+    if itemLibraryTried then return itemLibraryCache end
+    itemLibraryTried = true
+
+    local ok, res = pcall(function()
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local module = modules and modules:FindFirstChild("ItemLibrary")
+        if not module or not module:IsA("ModuleScript") then return nil end
+        return require(module)
+    end)
+
+    if ok and type(res) == "table" then
         itemLibraryCache = res
         return res
     end
+    itemLibraryCache = nil
     return nil
 end
 
@@ -92,17 +102,6 @@ local function statRoots()
         end
     end
     return roots
-end
-
-local function findWeaponStats(name)
-    if type(name) ~= "string" or name == "" then return nil end
-    local roots = statRoots()
-    if not roots then return nil end
-    for _, root in ipairs(roots) do
-        local entry = root[name]
-        if type(entry) == "table" then return entry end
-    end
-    return nil
 end
 
 --------------------------------------------------------------------
@@ -230,38 +229,6 @@ local function getTargetVelocity(part)
     return Vector3.zero
 end
 
-local muzzleCache = { value = nil, at = 0 }
-
-local function getMuzzleSpeed()
-    local now = os.clock()
-    if now - muzzleCache.at < 0.25 then return muzzleCache.value end
-    muzzleCache.at = now
-
-    local speed = nil
-    pcall(function()
-        local controller = getController()
-        if not controller or type(controller.GetFighter) ~= "function" then return end
-        local ok, fighter = pcall(controller.GetFighter, controller, LocalPlayer)
-        if not ok or type(fighter) ~= "table" or type(fighter.Items) ~= "table" then return end
-
-        for _, item in pairs(fighter.Items) do
-            if type(item) == "table" and item.IsEquipped then
-                local stats = type(item.Name) == "string" and findWeaponStats(item.Name) or nil
-                local s = stats and tonumber(stats.ProjectileSpeed) or nil
-                if type(item.Data) == "table" then
-                    local d = tonumber(item.Data.ProjectileSpeed)
-                    if (not s or s <= 40) and d then s = d end
-                end
-                if s and s > 40 and s < 2000 then speed = s end
-                break
-            end
-        end
-    end)
-
-    muzzleCache.value = speed
-    return speed
-end
-
 local function getAimPosition(part)
     local pos = part.Position
     if not state.prediction then return pos end
@@ -269,22 +236,16 @@ local function getAimPosition(part)
     local vel = getTargetVelocity(part)
     if vel.Magnitude < 1.5 then return pos end
 
-    local cam = workspace.CurrentCamera
-    local origin = cam and cam.CFrame.Position or pos
-
+    -- Lead time = half the network ping + a user-tunable bullet flight time.
+    -- (No controller access needed, so this can never trigger the module crash.)
     local ping = 0
     pcall(function() ping = LocalPlayer:GetNetworkPing() end)
     if type(ping) ~= "number" or ping < 0 then ping = 0 end
     if ping > 1 then ping = ping / 1000 end
     ping = math.clamp(ping, 0, 0.25)
 
-    local t = ping * 0.5
-    local speed = getMuzzleSpeed()
-    if speed then
-        local dist = (pos - origin).Magnitude
-        t = t + dist / speed
-    end
-    t = math.clamp(t, 0, 0.45)
+    local t = ping * 0.5 + state.leadMs / 1000
+    t = math.clamp(t, 0, 0.5)
 
     return pos + vel * t
 end
@@ -627,7 +588,11 @@ end)
 --------------------------------------------------------------------
 -- Weapon mods: Rapid Fire / No Recoil / No Spread (ItemLibrary stats)
 --------------------------------------------------------------------
-local originalStatValues = {}
+local originalStatValues = setmetatable({}, { __mode = "k" })
+local modsEverUsed = false
+
+local RAPID_FACTOR = 0.5     -- cooldown multiplier while Rapid Fire is on
+local RAPID_MIN = 0.07       -- never go below 70 ms (prevents effect/remote flooding)
 
 local function keyLower(k)
     return string.lower(tostring(k))
@@ -668,44 +633,42 @@ local function applyWeaponStats()
     local roots = statRoots()
     if not roots then return end
 
-    local seen = {}
     for _, root in ipairs(roots) do
         for _, stats in pairs(root) do
-            if type(stats) == "table" and not seen[stats] then
-                seen[stats] = true
-
+            if type(stats) == "table" then
                 local orig = originalStatValues[stats]
-                if not orig then
-                    orig = {}
-                    originalStatValues[stats] = orig
-                end
 
                 for key, value in pairs(stats) do
                     if type(value) == "number" then
                         local origKey = keyLower(key)
+                        local saved = orig and orig[origKey]
+
+                        if saved == nil then
+                            saved = { key = key, value = value }
+                            if orig == nil then
+                                orig = {}
+                                originalStatValues[stats] = orig
+                            end
+                            orig[origKey] = saved
+                        end
+
+                        local base = saved.value
                         local target = nil
 
-                        if state.rapidFire and isRapidKey(key) then
-                            target = math.min(value, 0.02)
+                        if state.rapidFire and base > 0 and isRapidKey(key) then
+                            target = math.max(base * RAPID_FACTOR, math.min(base, RAPID_MIN))
                         elseif state.noRecoil and isRecoilKey(key) then
                             target = 0
                         elseif state.noSpread and isSpreadKey(key) then
                             target = 0
                         end
 
-                        if target ~= nil then
-                            if orig[origKey] == nil then
-                                orig[origKey] = { key = key, value = value }
-                            end
-                            if stats[key] ~= target then
-                                pcall(function() stats[key] = target end)
-                            end
-                        else
-                            local saved = orig[origKey]
-                            if saved and saved.key == key
-                                and stats[key] ~= saved.value then
-                                pcall(function() stats[key] = saved.value end)
-                            end
+                        if target == nil then
+                            target = base
+                        end
+
+                        if stats[saved.key] ~= target then
+                            pcall(function() stats[saved.key] = target end)
                         end
                     end
                 end
@@ -714,11 +677,29 @@ local function applyWeaponStats()
     end
 end
 
+-- Weapon-mod buttons call this too, so the change applies immediately.
+local function onWeaponModToggle()
+    modsEverUsed = true
+    task.spawn(function()
+        pcall(applyWeaponStats)
+    end)
+end
+
+-- Keep stats applied (the game can refresh ItemLibrary tables) and restore
+-- originals once every mod is switched off. Stops touching the library
+-- entirely if it could not be loaded.
 task.spawn(function()
     while true do
-        task.wait(2)
-        if state.rapidFire or state.noRecoil or state.noSpread then
-            pcall(applyWeaponStats)
+        task.wait(1.5)
+        if modsEverUsed then
+            if state.rapidFire or state.noRecoil or state.noSpread then
+                pcall(applyWeaponStats)
+            elseif itemLibraryCache ~= nil then
+                pcall(applyWeaponStats) -- all off: restores original values once
+                modsEverUsed = false
+            else
+                modsEverUsed = false
+            end
         end
     end
 end)
@@ -996,13 +977,22 @@ local function makeSmallButton(y, text, onClick)
     return b
 end
 
-makeToggle(2, "Aimbot", "aimEnabled")
-makeSlider(38, "Aim FOV", "aimFov", 20, 600, 5, "px")
-makeSlider(74, "Aim Range", "aimRange", 20, 600, 10, " studs")
-makeSlider(110, "Smoothing", "aimSmoothing", 1, 40, 1, "")
-makeSlider(146, "Aim Gain", "aimGain", 5, 100, 5, "%")
+-- Layout cursor: every control gets the next free row, so adding/removing
+-- controls can never overlap or run outside the scroll canvas.
+local cy = 4
+local function row(h)
+    local y = cy
+    cy = cy + h
+    return y
+end
 
-makeCycleButton(182, function(b)
+makeToggle(row(36), "Aimbot", "aimEnabled")
+makeSlider(row(38), "Aim FOV", "aimFov", 20, 600, 5, "px")
+makeSlider(row(38), "Aim Range", "aimRange", 20, 600, 10, " studs")
+makeSlider(row(38), "Smoothing", "aimSmoothing", 1, 40, 1, "")
+makeSlider(row(38), "Aim Gain", "aimGain", 5, 100, 5, "%")
+
+makeCycleButton(row(36), function(b)
     local function render()
         local opt = AIM_PART_OPTIONS[state.aimPartIndex] or AIM_PART_OPTIONS[1]
         b.Text = "Aim part: " .. opt.label .. "  (click to cycle)"
@@ -1014,25 +1004,26 @@ makeCycleButton(182, function(b)
     end)
 end)
 
-makeToggle(218, "Prediction", "prediction")
+makeToggle(row(36), "Prediction", "prediction")
+makeSlider(row(38), "Prediction lead", "leadMs", 0, 400, 10, "ms")
 
-makeToggle(254, "Silent Aim", "silentEnabled")
-makeSlider(290, "Silent FOV", "silentFov", 10, 400, 5, "px")
-makeSlider(326, "Silent Range", "silentRange", 20, 600, 10, " studs")
+makeToggle(row(36), "Silent Aim", "silentEnabled")
+makeSlider(row(38), "Silent FOV", "silentFov", 10, 400, 5, "px")
+makeSlider(row(38), "Silent Range", "silentRange", 20, 600, 10, " studs")
 
-makeToggle(362, "Triggerbot", "triggerEnabled")
-makeSlider(398, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
-makeSlider(434, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
-makeSlider(470, "Trigger Delay", "triggerDelay", 20, 500, 10, "ms")
+makeToggle(row(36), "Triggerbot", "triggerEnabled")
+makeSlider(row(38), "Trigger Range", "triggerRange", 10, 300, 5, " studs")
+makeSlider(row(38), "Trigger FOV", "triggerFov", 5, 120, 1, "px")
+makeSlider(row(38), "Trigger Delay", "triggerDelay", 20, 500, 10, "ms")
 
-makeToggle(506, "ESP", "espEnabled")
-makeSlider(542, "ESP Range", "espRange", 50, 1000, 10, " studs")
-makeToggle(578, "Show teammates", "showTeammates")
-makeToggle(614, "Ignore friends", "ignoreFriends")
+makeToggle(row(36), "ESP", "espEnabled")
+makeSlider(row(38), "ESP Range", "espRange", 50, 1000, 10, " studs")
+makeToggle(row(36), "Show teammates", "showTeammates")
+makeToggle(row(36), "Ignore friends", "ignoreFriends")
 
-makeToggle(650, "Rapid Fire", "rapidFire", applyWeaponStats)
-makeToggle(686, "No Recoil", "noRecoil", applyWeaponStats)
-makeToggle(722, "No Spread", "noSpread", applyWeaponStats)
+makeToggle(row(36), "Rapid Fire", "rapidFire", onWeaponModToggle)
+makeToggle(row(36), "No Recoil", "noRecoil", onWeaponModToggle)
+makeToggle(row(36), "No Spread", "noSpread", onWeaponModToggle)
 
 local function renderMethod()
     if not hasMouseMoveRel then
@@ -1044,7 +1035,8 @@ local function renderMethod()
         or "Aim method: camera (click to switch)"
 end
 
-local methodBtn = makeSmallButton(758, renderMethod(), function()
+local methodBtn
+methodBtn = makeSmallButton(row(26), renderMethod(), function()
     if hasMouseMoveRel then
         state.aimUseMouse = not state.aimUseMouse
         methodBtn.Text = renderMethod()
@@ -1074,4 +1066,6 @@ local function dumpTeamInfo()
     end
 end
 
-makeSmallButton(782, "Dump team info -> console", dumpTeamInfo)
+makeSmallButton(row(26), "Dump team info -> console", dumpTeamInfo)
+
+content.CanvasSize = UDim2.new(0, 0, 0, cy + 8)
