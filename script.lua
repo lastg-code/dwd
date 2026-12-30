@@ -10,9 +10,11 @@ local LocalPlayer = Players.LocalPlayer
 
 local state = {
     aimEnabled = false,
+    aimUseMouse = true,
     aimFov = 220,
     aimRange = 250,
     aimSmoothing = 18,
+    aimGain = 35,
     triggerEnabled = false,
     triggerRange = 80,
     triggerFov = 30,
@@ -23,6 +25,9 @@ local state = {
 
 local ENEMY_COLOR = Color3.fromRGB(255, 70, 70)
 local TEAM_COLOR = Color3.fromRGB(70, 255, 120)
+
+-- executor mouse-move function (true on most PC executors)
+local hasMouseMoveRel = type(mousemoverel) == "function"
 
 --------------------------------------------------------------------
 -- targeting helpers
@@ -177,8 +182,32 @@ end
 --------------------------------------------------------------------
 -- Aimbot
 --------------------------------------------------------------------
+-- Method 1: real mouse movement (mousemoverel) — like Soluna's aimbot
+local function mouseAimStep()
+    if not state.aimEnabled then return end
+    if not (state.aimUseMouse and hasMouseMoveRel) then return end
+
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local target = findTarget(state.aimFov, state.aimRange)
+    if not target then return end
+
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    local screenPos, onScreen = cam:WorldToViewportPoint(target.Position)
+    if not onScreen or screenPos.Z <= 0 then return end
+
+    local gain = state.aimGain / 100
+    mousemoverel((screenPos.X - center.X) * gain, (screenPos.Y - center.Y) * gain)
+end
+
+RunService.RenderStepped:Connect(mouseAimStep)
+
+-- Method 2: camera CFrame fallback
 local function aimStep(dt)
     if not state.aimEnabled then return end
+    if state.aimUseMouse and hasMouseMoveRel then return end
 
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -256,15 +285,17 @@ local gui = Instance.new("ScreenGui")
 gui.Name = "MyScriptUI"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
+gui.DisplayOrder = 2147483647
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local PANEL_W = 260
-local PANEL_H = 410
+local PANEL_H = 456
 local TITLE_H = 32
 
 local panel = Instance.new("Frame")
 panel.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
-panel.Position = UDim2.new(0, 12, 0.5, -205)
+panel.Position = UDim2.new(0, 12, 0.5, -228)
 panel.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 panel.BorderSizePixel = 0
 panel.Parent = gui
@@ -482,11 +513,47 @@ makeToggle(2, "Aimbot", "aimEnabled")
 makeSlider(38, "Aim FOV", "aimFov", 20, 600, 5, "px")
 makeSlider(74, "Aim Range", "aimRange", 20, 600, 10, " studs")
 makeSlider(110, "Smoothing", "aimSmoothing", 1, 40, 1, "")
+makeSlider(146, "Aim Gain", "aimGain", 5, 100, 5, "%")
 
-makeToggle(146, "Triggerbot", "triggerEnabled")
-makeSlider(182, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
-makeSlider(218, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
+makeToggle(182, "Triggerbot", "triggerEnabled")
+makeSlider(218, "Trigger Range", "triggerRange", 10, 300, 5, " studs")
+makeSlider(254, "Trigger FOV", "triggerFov", 5, 120, 1, "px")
 
-makeToggle(254, "ESP", "espEnabled")
-makeSlider(290, "ESP Range", "espRange", 50, 1000, 10, " studs")
-makeToggle(326, "Show teammates", "showTeammates")
+makeToggle(290, "ESP", "espEnabled")
+makeSlider(326, "ESP Range", "espRange", 50, 1000, 10, " studs")
+makeToggle(362, "Show teammates", "showTeammates")
+
+-- aim method status / switcher
+local methodBtn = Instance.new("TextButton")
+methodBtn.Size = UDim2.new(1, -24, 0, 20)
+methodBtn.Position = UDim2.fromOffset(12, 396)
+methodBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+methodBtn.Text = ""
+methodBtn.Font = Enum.Font.Gotham
+methodBtn.TextSize = 12
+methodBtn.TextColor3 = Color3.fromRGB(180, 180, 180)
+methodBtn.Parent = content
+
+local methodCorner = Instance.new("UICorner")
+methodCorner.CornerRadius = UDim.new(0, 6)
+methodCorner.Parent = methodBtn
+
+local function renderMethod()
+    if not hasMouseMoveRel then
+        state.aimUseMouse = false
+        methodBtn.Text = "Aim method: camera (no mousemoverel)"
+    else
+        methodBtn.Text = state.aimUseMouse
+            and "Aim method: mouse (click to switch)"
+            or "Aim method: camera (click to switch)"
+    end
+end
+
+methodBtn.MouseButton1Click:Connect(function()
+    if hasMouseMoveRel then
+        state.aimUseMouse = not state.aimUseMouse
+        renderMethod()
+    end
+end)
+
+renderMethod()
